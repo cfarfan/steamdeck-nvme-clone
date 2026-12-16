@@ -15,7 +15,7 @@ DECK_HOST=""
 DECK_USER="deck"
 DRY_RUN=false
 HAS_GUM=false
-command -v gum >/dev/null 2>&1 && HAS_GUM=true
+[[ -t 0 && -t 1 ]] && command -v gum >/dev/null 2>&1 && HAS_GUM=true
 
 usage() {
   cat <<'EOF'
@@ -268,14 +268,71 @@ fi
 
 mounted="$(run_deck "lsblk -rn -o MOUNTPOINT '$DST' | grep '[^[:space:]]' || true")"
 if [[ -n "$mounted" ]]; then
-  err "Target $DST has mounted partitions ($mounted). Unmount them first!"
-  exit 1
+  warn "Target $DST has mounted partitions:"
+  echo "$mounted"
+  if [[ "$DRY_RUN" == true ]]; then
+    info "[DRY RUN] Would prompt to unmount $DST partitions."
+  else
+    ask_confirm "Unmount all partitions on $DST before continuing?" || { echo "Aborted."; exit 0; }
+    if [[ "$MODE" == "local" ]]; then
+      sudo umount "${DST}"* 2>/dev/null || true
+    else
+      ssh -t "${DECK_USER}@${DECK_HOST}" "sudo umount ${DST}* 2>/dev/null || true"
+    fi
+  fi
 fi
 
 echo
 info "Current drive layout on Steam Deck:"
 run_deck 'lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,TRAN,MODEL'
 echo
+
+# ---------- Step 3.5: Idempotency Check (Already Cloned?) ----------
+
+ACTION="full"
+dst_labels="$(run_deck "lsblk -rn -o LABEL '$DST' | tr '\n' ' '" || true)"
+dst_part8_bytes="$(run_deck "lsblk -dn -b -o SIZE '${DST}8' 2>/dev/null || echo 0")"
+
+if [[ "$dst_labels" == *"esp"* && "$dst_labels" == *"rootfs"* && "$dst_labels" == *"home"* ]] && (( dst_part8_bytes > 0 )); then
+  # Check if partition 8 already uses >= 95% of the target disk
+  pct_used=$(( dst_part8_bytes * 100 / dst_bytes ))
+  if (( pct_used >= 95 )); then
+    ok "$DST already has a complete SteamOS clone with /home expanded (${pct_used}% of disk)!"
+    if [[ "$DRY_RUN" == true ]]; then
+      ok "[DRY RUN] Target is already cloned and expanded — nothing to do."
+      exit 0
+    fi
+    next_step="$(ask_choose "Target already cloned. What would you like to do?" \
+      "Exit (nothing to do — already ready to swap)" \
+      "Verify / repair /home filesystem only (e2fsck + resize2fs)" \
+      "Incremental sync /home changes only (rsync, fast)" \
+      "Full re-clone from scratch (overwrites entire disk)")"
+    case "$next_step" in
+      Exit*)
+        ok "Nothing changed. Your 2TB drive is ready to swap!"
+        exit 0
+        ;;
+      Verify*) ACTION="expand" ;;
+      Incremental*) ACTION="rsync" ;;
+      Full*) ACTION="full" ;;
+    esac
+  else
+    warn "$DST already has SteamOS partitions, but /home is not expanded yet (${pct_used}% of disk)."
+    if [[ "$DRY_RUN" == true ]]; then
+      ok "[DRY RUN] Would skip dd and only expand ${DST}8 to 100% + resize2fs."
+      exit 0
+    fi
+    next_step="$(ask_choose "How would you like to proceed?" \
+      "Resume: expand /home to 100% only (skip dd)" \
+      "Full re-clone from scratch (dd + expand)" \
+      "Exit")"
+    case "$next_step" in
+      Resume*) ACTION="expand" ;;
+      Full*) ACTION="full" ;;
+      *) exit 0 ;;
+    esac
+  fi
+fi
 
 # ---------- Step 4: Final Confirmation ----------
 
@@ -284,16 +341,22 @@ if [[ "$DRY_RUN" == true ]]; then
   exit 0
 fi
 
-warn "DANGER: Every byte on $DST ($picked) will be PERMANENTLY OVERWRITTEN!"
-ask_confirm "Clone /dev/nvme0n1 -> $DST and expand /home to 100%?" || { echo "Aborted."; exit 0; }
+if [[ "$ACTION" == "full" ]]; then
+  warn "DANGER: Every byte on $DST ($picked) will be PERMANENTLY OVERWRITTEN!"
+  ask_confirm "Clone /dev/nvme0n1 -> $DST and expand /home to 100%?" || { echo "Aborted."; exit 0; }
 
-confirm_name="$(ask_input "Type '${DST_NAME}' to confirm:" "$DST_NAME" "")"
-if [[ "$confirm_name" != "$DST_NAME" ]]; then
-  err "Confirmation mismatch (expected '${DST_NAME}'). Aborted."
-  exit 1
+  confirm_name="$(ask_input "Type '${DST_NAME}' to confirm:" "$DST_NAME" "")"
+  if [[ "$confirm_name" != "$DST_NAME" ]]; then
+    err "Confirmation mismatch (expected '${DST_NAME}'). Aborted."
+    exit 1
+  fi
+elif [[ "$ACTION" == "rsync" ]]; then
+  ask_confirm "Incrementally sync /home -> ${DST}8 using rsync?" || { echo "Aborted."; exit 0; }
+elif [[ "$ACTION" == "expand" ]]; then
+  ask_confirm "Run GPT fix, expand ${DST}8 to 100%, e2fsck, and resize2fs?" || { echo "Aborted."; exit 0; }
 fi
 
-# ---------- Step 5: Execute Clone & Resize Pipeline ----------
+# ---------- Step 5: Execute Chosen Action ----------
 
 remote_script="$(cat <<EOF
 #!/usr/bin/env bash
@@ -301,6 +364,7 @@ set -euo pipefail
 
 SRC="/dev/nvme0n1"
 DST="$DST"
+ACTION="$ACTION"
 
 if [[ \$EUID -ne 0 ]]; then
   echo "Must run as root via sudo." >&2
@@ -317,13 +381,29 @@ if lsblk -rn -o MOUNTPOINT "\$DST" | grep -q "[^[:space:]]"; then
   exit 1
 fi
 
-echo "Flushing filesystem caches..."
-sync
+if [[ "\$ACTION" == "rsync" ]]; then
+  mnt="\$(mktemp -d /tmp/deck-home-sync.XXXXXX)"
+  trap 'umount "\$mnt" 2>/dev/null || true; rmdir "\$mnt" 2>/dev/null || true' EXIT
+  echo "Mounting \${DST}8 at \$mnt..."
+  mount "\${DST}8" "\$mnt"
+  echo "Syncing /home -> \${DST}8 (only changed files)..."
+  systemd-inhibit --what=sleep:idle --why="Syncing SteamOS /home" \\
+    rsync -aHAX --delete --info=progress2 /home/ "\$mnt/"
+  sync
+  umount "\$mnt"
+  echo "Incremental /home sync complete!"
+  exit 0
+fi
 
-echo
-echo "Step 1/4: Cloning \$SRC -> \$DST (sleep inhibited)..."
-systemd-inhibit --what=sleep:idle --why="Cloning SteamOS SSD" \\
-  dd if="\$SRC" of="\$DST" bs=16M status=progress conv=fsync
+if [[ "\$ACTION" == "full" ]]; then
+  echo "Flushing filesystem caches..."
+  sync
+
+  echo
+  echo "Step 1/4: Cloning \$SRC -> \$DST (sleep inhibited)..."
+  systemd-inhibit --what=sleep:idle --why="Cloning SteamOS SSD" \\
+    dd if="\$SRC" of="\$DST" bs=16M status=progress conv=fsync
+fi
 
 echo
 echo "Step 2/4: Relocating backup GPT header to end of \$DST..."
@@ -344,7 +424,7 @@ sync
 
 echo
 echo "============================================================"
-echo "CLONE COMPLETE! Final layout on \$DST:"
+echo "DONE! Final layout on \$DST:"
 lsblk -o NAME,SIZE,FSTYPE,LABEL "\$DST"
 echo "============================================================"
 EOF

@@ -25,6 +25,7 @@ Upgrading your Steam Deck's internal SSD normally means either flashing a recove
 - **🖥️ Remote SSH mode** — run from your Linux/macOS laptop so you never have to type long commands on the Steam Deck's on-screen keyboard.
 - **🛡️ Multi-layer safety checks** — only shows USB drives (`TRAN=usb`), verifies the target is unmounted and ≥ source size, inhibits sleep during `dd`, and requires typing the target device name before writing a single byte.
 - **📈 Automatic `/home` expansion** — relocates the backup GPT header (`sgdisk -e`), resizes partition 8 to `100%`, checks the `ext4` journal (`e2fsck`), and grows the filesystem (`resize2fs`) so the full 1 TB / 2 TB is ready on first boot.
+- **♻️ Idempotent & re-runnable** — if you run `./deck-clone.sh` again on an already-cloned drive, it detects the existing SteamOS partitions and lets you exit cleanly, resume expansion only, or do a fast incremental `rsync` of `/home` instead of rewriting the whole disk.
 
 ---
 
